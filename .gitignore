@@ -1,0 +1,17 @@
+# Relatorios gerados pela ferramenta
+# (contem nome do computador, usuario, IPs e eventos: nunca publicar)
+WinCareToolkit_*.txt
+Relatorios/
+relatorios/
+
+# Logs e arquivos temporarios
+*.log
+*.tmp
+
+# Arquivos do Windows
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# Configuracoes locais de editor
+.vscode/
