@@ -6,6 +6,15 @@ O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e 
 
 ## [Não lançado]
 
+### Adicionado
+- Barra animada com tempo decorrido enquanto comandos demorados (DISM, SFC, defrag etc.) são executados.
+- Barra de progresso geral ("Etapa X de 11") na manutenção completa e progresso da remoção de arquivos na limpeza de temporários.
+- As animações aparecem só na tela; o relatório `.txt` continua sem elas.
+
+### Alterado
+- A saída dos comandos é exibida ao final de cada um, sem as linhas de porcentagem repetidas do DISM e do SFC.
+- Novos limites padrão: limpeza de temporários com mais de **7 dias** (antes 14), até **15 eventos** listados (antes 10) e relatórios mantidos por **30 dias** (antes 90).
+
 ### Planejado
 - Restauração automática do plano de energia a partir do backup.
 - Opção para ativar o plano **Desempenho Máximo**.

@@ -29,6 +29,13 @@ Ela reúne em um só lugar verificações e limpezas comuns do dia a dia de supo
 
 > Mantenha a pasta `src` ao lado do `Iniciar.bat`. O inicializador procura o script nesse caminho.
 
+### Durante a execução
+
+- Comandos demorados (DISM, SFC, defrag) mostram uma **barra animada com o tempo decorrido**. A saída do comando aparece quando ele termina.
+- Na manutenção completa (opção 12), uma barra no topo da janela indica a etapa atual ("Etapa 6 de 11").
+- As barras aparecem só na tela: o relatório `.txt` não as registra.
+- A opção 12 pode levar **vários minutos** (DISM, SFC e otimização de disco são as etapas mais longas). Prefira executá-la fora do horário de uso.
+
 ## Estrutura do projeto
 
 ```
@@ -56,7 +63,7 @@ Legenda: 🔍 **só lê** informações · ✏️ **altera** algo no Windows
 |---|---|---|---|
 | 1 | Inventário e memória RAM | 🔍 | Mostra versão do Windows, fabricante, modelo, RAM total/livre e último boot. |
 | 2 | Espaço em disco | 🔍 | Mostra capacidade e espaço livre de cada disco. Alerta abaixo de 15% livre. |
-| 3 | Limpeza de temporários | ✏️ | Apaga arquivos **criados e alterados há mais de 14 dias** no `%TEMP%` de quem executou, no `%TEMP%` do **usuário logado** (quando outro administrador autorizou a elevação) e em `C:\Windows\Temp`, e depois remove as pastas antigas que ficaram vazias. Arquivos em uso são ignorados, e atalhos de pasta (junções) nunca são seguidos. |
+| 3 | Limpeza de temporários | ✏️ | Apaga arquivos **criados e alterados há mais de 7 dias** no `%TEMP%` de quem executou, no `%TEMP%` do **usuário logado** (quando outro administrador autorizou a elevação) e em `C:\Windows\Temp`, e depois remove as pastas antigas que ficaram vazias. Arquivos em uso são ignorados, e atalhos de pasta (junções) nunca são seguidos. |
 | 4 | Windows Search | 🔍 / ✏️ | Mostra o estado do serviço. Se estiver parado (e não desativado), **tenta iniciá-lo**. |
 | 5 | Rede e DNS | 🔍 / ✏️ | Mostra IP e gateway das placas ativas e **limpa o cache de DNS** (`ipconfig /flushdns`). |
 | 6 | DISM e SFC | 🔍 | Diagnóstico com `DISM /CheckHealth` e `sfc /verifyonly`. Não repara nada. |
@@ -64,7 +71,7 @@ Legenda: 🔍 **só lê** informações · ✏️ **altera** algo no Windows
 | 8 | Otimização SSD / HDD | ✏️ | Executa `defrag C: /O`: o Windows escolhe a operação certa (TRIM no SSD, desfragmentação no HDD). |
 | 9 | Antivírus e drivers | 🔍 | Mostra o estado do Microsoft Defender, avisa se há reinício pendente e lista dispositivos com problema de driver no Gerenciador de Dispositivos. |
 | 10 | Energia e monitores | 🔍 | Mostra o plano de energia ativo e os monitores conectados. |
-| 11 | Erros recentes | 🔍 | Lista até 10 eventos de **erro** e **críticos** do log *Sistema* dos últimos 2 dias (ex.: Kernel-Power 41, desligamento inesperado). Eventos críticos entram no resumo de alertas. |
+| 11 | Erros recentes | 🔍 | Lista até 15 eventos de **erro** e **críticos** do log *Sistema* dos últimos 2 dias (ex.: Kernel-Power 41, desligamento inesperado). Eventos críticos entram no resumo de alertas. |
 | 12 | Executar todas | ✏️ | Executa as opções 1 a 11 em sequência. |
 | 13 | Ajustes avançados | ✏️ | Abre o menu abaixo. |
 | 14 | Abrir relatórios | 🔍 | Abre a pasta de relatórios no Explorador. |
@@ -108,7 +115,7 @@ C:\ProgramData\WinCareToolkit\Relatorios\
 
 Se essa pasta não puder ser criada, o relatório vai para `Documentos\WinCareToolkit\Relatorios\` de quem executou. Os relatórios nunca ficam no `%TEMP%`, para que a limpeza de temporários não os apague.
 
-A pasta `C:\ProgramData\WinCareToolkit` é acessível **somente por Administradores e SYSTEM**: usuários comuns do computador não conseguem ler os relatórios. Relatórios e backups com mais de **90 dias** são apagados automaticamente. Os limites (dias, porcentagens) podem ser alterados na seção `CONFIGURACOES GERAIS`, no topo do script.
+A pasta `C:\ProgramData\WinCareToolkit` é acessível **somente por Administradores e SYSTEM**: usuários comuns do computador não conseguem ler os relatórios. Relatórios e backups com mais de **30 dias** são apagados automaticamente. Os limites (dias, porcentagens) podem ser alterados na seção `CONFIGURACOES GERAIS`, no topo do script.
 
 Os relatórios contêm **nome do computador, quem executou, o usuário logado, endereços IP, gateway e mensagens de eventos**. Revise e remova essas informações antes de anexar um relatório em uma *issue* pública. O `.gitignore` do projeto já impede que relatórios sejam enviados ao repositório por engano.
 

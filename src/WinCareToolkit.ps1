@@ -23,11 +23,11 @@ $PASTA_RELATORIOS         = Join-Path $PASTA_APP "Relatorios"
 $PASTA_RELATORIOS_RESERVA = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "$ID_APP\Relatorios"
 
 # Limites usados pelas rotinas
-$DIAS_LIMPEZA_TEMP        = 14   # arquivos temporarios mais antigos que isso sao removidos
+$DIAS_LIMPEZA_TEMP        = 7   # arquivos temporarios mais antigos que isso sao removidos
 $PERCENTUAL_MINIMO_DISCO  = 15   # alerta quando o espaco livre fica abaixo deste %
 $DIAS_EVENTOS             = 2    # periodo consultado no log de eventos
-$MAX_EVENTOS              = 10   # quantidade maxima de eventos listados
-$DIAS_MANTER_RELATORIOS   = 90   # relatorios e backups mais antigos sao apagados
+$MAX_EVENTOS              = 15   # quantidade maxima de eventos listados
+$DIAS_MANTER_RELATORIOS   = 30   # relatorios e backups mais antigos sao apagados
 
 $avisos = New-Object 'System.Collections.Generic.List[string]'
 $relatorio = $null
@@ -60,31 +60,162 @@ function Titulo($msg) {
     Write-Host "========================================================"
 }
 
+# ==========================================================
+# ANIMACAO DE PROGRESSO
+# Os quadros sao escritos direto no console ([Console]::Write),
+# que NAO entra no relatorio (Start-Transcript). Assim a tela
+# fica animada e o .txt continua limpo.
+# ==========================================================
+
+function Testar-ConsoleInterativo {
+    try {
+        return (-not [Console]::IsOutputRedirected) -and ([Console]::WindowWidth -gt 40)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Limpar-LinhaConsole {
+    try {
+        $largura = [Console]::WindowWidth - 1
+        [Console]::Write("`r" + (' ' * $largura) + "`r")
+    }
+    catch { }
+}
+
+# Barra "vai e volta" enquanto o processo roda, com tempo decorrido.
+function Aguardar-ComAnimacao([Diagnostics.Process]$processo, [string]$nome) {
+
+    $animar = Testar-ConsoleInterativo
+    $cronometro = [Diagnostics.Stopwatch]::StartNew()
+
+    $larguraBarra = 24
+    $tamanhoBloco = 6
+    $posicao = 0
+    $direcao = 1
+    $giro = @('|', '/', '-', '\')
+    $quadro = 0
+
+    while (-not $processo.WaitForExit(100)) {
+
+        if (-not $animar) { continue }
+
+        $barra = (' ' * $posicao) + ('=' * $tamanhoBloco) + (' ' * ($larguraBarra - $tamanhoBloco - $posicao))
+
+        $linha = " {0} [{1}] {2}  {3:hh\:mm\:ss}" -f $giro[$quadro % 4], $barra, $nome, $cronometro.Elapsed
+
+        $maximo = [Console]::WindowWidth - 1
+        if ($linha.Length -gt $maximo) { $linha = $linha.Substring(0, $maximo) }
+
+        [Console]::ForegroundColor = 'Cyan'
+        [Console]::Write("`r" + $linha.PadRight($maximo))
+        [Console]::ResetColor()
+
+        $quadro++
+        $posicao += $direcao
+
+        if ($posicao -le 0 -or $posicao -ge ($larguraBarra - $tamanhoBloco)) {
+            $direcao = -$direcao
+        }
+    }
+
+    if ($animar) { Limpar-LinhaConsole }
+
+    return $cronometro.Elapsed
+}
+
+# Monta a linha de argumentos, com aspas quando ha espacos.
+function Formatar-Argumentos([string[]]$argumentos) {
+
+    $partes = foreach ($a in $argumentos) {
+        if ($a -match '[\s"]') {
+            $a = $a -replace '(\\*)"', '$1$1\"'
+            $a = $a -replace '(\\+)$', '$1$1'
+            '"' + $a + '"'
+        }
+        else {
+            $a
+        }
+    }
+
+    return ($partes -join ' ')
+}
+
+# Remove do texto as linhas de progresso que o DISM, o SFC e o
+# defrag redesenham com retorno de carro (ex.: "[==== 45.2% ====]").
+function Limpar-SaidaProgresso([string]$texto) {
+
+    $linhas = foreach ($linha in ($texto -split "`r?`n")) {
+
+        # Linha redesenhada varias vezes: fica so a ultima versao.
+        if ($linha.Contains("`r")) {
+            $linha = @($linha -split "`r" | Where-Object { $_.Trim() })[-1]
+        }
+
+        if ($linha -match '^\s*\[[=\s\d.,%]*\]\s*$') { continue }
+
+        $linha
+    }
+
+    # Junta linhas em branco repetidas.
+    $saida = New-Object 'System.Collections.Generic.List[string]'
+    $anteriorVazia = $true
+
+    foreach ($linha in $linhas) {
+        $vazia = -not ([string]$linha).Trim()
+
+        if ($vazia -and $anteriorVazia) { continue }
+
+        $saida.Add([string]$linha)
+        $anteriorVazia = $vazia
+    }
+
+    return $saida
+}
+
 function Executar-Comando($programa, [string[]]$argumentos, [Text.Encoding]$codificacao = $null) {
     Info "Executando $programa $($argumentos -join ' ')"
 
-    # Alguns programas (ex.: sfc.exe) escrevem em UTF-16. Sem ajustar a
-    # codificacao, a saida aparece como "l e t r a s  e s p a c a d a s".
-    $codificacaoOriginal = [Console]::OutputEncoding
-
     try {
-        if ($codificacao) {
-            [Console]::OutputEncoding = $codificacao
+        # Alguns programas (ex.: sfc.exe) escrevem em UTF-16. Sem ajustar a
+        # codificacao, a saida aparece como "l e t r a s  e s p a c a d a s".
+        if (-not $codificacao) {
+            $codificacao = [Console]::OutputEncoding
         }
 
-        $ErrorActionPreference = 'Continue'
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = $programa
+        $info.Arguments = Formatar-Argumentos $argumentos
+        $info.UseShellExecute = $false
+        # Compartilha o console atual: assim o programa usa a mesma
+        # pagina de codigo (acentos corretos) da versao anterior.
+        $info.CreateNoWindow = $false
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = $codificacao
+        $info.StandardErrorEncoding = $codificacao
 
-        # Linhas de erro (stderr) viram texto simples, sem o
-        # cabecalho tecnico do PowerShell ("No linha:... caractere:...").
-        & $programa @argumentos 2>&1 | ForEach-Object {
-            if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ }
-        } | Out-Host
+        $processo = [Diagnostics.Process]::Start($info)
 
-        $codigo = $LASTEXITCODE
-        $ErrorActionPreference = 'Stop'
+        # Leitura em segundo plano: evita travar quando a saida e grande.
+        $leituraSaida = $processo.StandardOutput.ReadToEndAsync()
+        $leituraErro = $processo.StandardError.ReadToEndAsync()
+
+        $duracao = Aguardar-ComAnimacao $processo ([IO.Path]::GetFileName($programa))
+        $processo.WaitForExit()
+
+        $texto = $leituraSaida.Result + "`n" + $leituraErro.Result
+
+        foreach ($linha in (Limpar-SaidaProgresso $texto)) {
+            Write-Host $linha
+        }
+
+        $codigo = $processo.ExitCode
+        $processo.Dispose()
 
         if ($codigo -eq 0) {
-            OK "Comando finalizado sem erro."
+            OK ("Comando finalizado sem erro ({0:hh\:mm\:ss})." -f $duracao)
             return $true
         }
 
@@ -92,14 +223,9 @@ function Executar-Comando($programa, [string[]]$argumentos, [Text.Encoding]$codi
         return $false
     }
     catch {
-        $ErrorActionPreference = 'Stop'
+        Limpar-LinhaConsole
         Aviso $_.Exception.Message
         return $false
-    }
-    finally {
-        if ($codificacao) {
-            [Console]::OutputEncoding = $codificacaoOriginal
-        }
     }
 }
 
@@ -520,7 +646,25 @@ function Tarefa3 {
                 Where-Object { $_.PSIsContainer } |
                 Sort-Object { $_.FullName.Length } -Descending)
 
+            $processados = 0
+            $relogioBarra = [Diagnostics.Stopwatch]::StartNew()
+            $ultimaAtualizacao = -1000
+
             foreach ($arquivo in $arquivos) {
+
+                # Atualiza a barra no maximo 4 vezes por segundo.
+                # O Write-Progress e lento: chamado a cada arquivo,
+                # deixaria a limpeza ate 4x mais demorada.
+                if ($relogioBarra.ElapsedMilliseconds - $ultimaAtualizacao -ge 250) {
+                    $ultimaAtualizacao = $relogioBarra.ElapsedMilliseconds
+
+                    Write-Progress -Id 2 -Activity "Limpando $pasta" `
+                        -Status "$processados de $($arquivos.Count) arquivos" `
+                        -PercentComplete ([int]($processados / [math]::Max(1, $arquivos.Count) * 100))
+                }
+
+                $processados++
+
                 try {
                     Remove-Item -LiteralPath $arquivo.FullName -Force -ErrorAction Stop
                     $removidos++
@@ -529,6 +673,8 @@ function Tarefa3 {
                     $ignorados++
                 }
             }
+
+            Write-Progress -Id 2 -Activity "Limpando $pasta" -Completed
 
             foreach ($subpasta in $subpastas) {
                 try {
@@ -1018,7 +1164,31 @@ function Executar-Manutencao([string[]]$tarefas, [string]$descricao) {
     try {
         Iniciar-Relatorio $descricao
 
+        $nomesTarefas = @{
+            "1" = "Inventario";             "2" = "Espaco em disco"
+            "3" = "Limpeza de temporarios"; "4" = "Windows Search"
+            "5" = "Rede e DNS";             "6" = "DISM e SFC"
+            "7" = "Limpeza de componentes"; "8" = "Otimizacao de armazenamento"
+            "9" = "Antivirus e drivers";    "10" = "Energia e monitores"
+            "11" = "Eventos recentes"
+        }
+
+        $total = $tarefas.Count
+        $indice = 0
+
         foreach ($tarefa in $tarefas) {
+
+            $indice++
+
+            # Barra geral no topo da tela (so quando ha varias etapas).
+            # O Write-Progress nao entra no relatorio.
+            if ($total -gt 1) {
+                $nome = if ($nomesTarefas.ContainsKey($tarefa)) { $nomesTarefas[$tarefa] } else { $tarefa }
+
+                Write-Progress -Id 1 -Activity "$NOME_APP - $descricao" `
+                    -Status "Etapa $indice de $($total): $nome" `
+                    -PercentComplete ([int](($indice - 1) / $total * 100))
+            }
 
             $cronometro = [Diagnostics.Stopwatch]::StartNew()
 
@@ -1059,6 +1229,8 @@ function Executar-Manutencao([string[]]$tarefas, [string]$descricao) {
         Write-Host "[ERRO] $($_.Exception.Message)" -ForegroundColor Red
     }
     finally {
+        Write-Progress -Id 1 -Activity $NOME_APP -Completed
+
         if ($script:transcript) {
             Finalizar-Relatorio
         }
