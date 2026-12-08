@@ -14,7 +14,7 @@ $ErrorActionPreference = "Stop"
 # ==========================================================
 
 $NOME_APP                 = "WinCare Toolkit"
-$VERSAO_APP               = "1.1.0"
+$VERSAO_APP               = "1.2.0"
 $ID_APP                   = "WinCareToolkit"
 $PASTA_APP                = Join-Path $env:ProgramData $ID_APP
 $PASTA_RELATORIOS         = Join-Path $PASTA_APP "Relatorios"
