@@ -14,16 +14,27 @@ $ErrorActionPreference = "Stop"
 # ==========================================================
 
 $NOME_APP                 = "WinCare Toolkit"
-$VERSAO_APP               = "1.0.0"
+$VERSAO_APP               = "1.1.0"
 $ID_APP                   = "WinCareToolkit"
-$PASTA_RELATORIOS         = Join-Path $env:ProgramData "$ID_APP\Relatorios"
+$PASTA_APP                = Join-Path $env:ProgramData $ID_APP
+$PASTA_RELATORIOS         = Join-Path $PASTA_APP "Relatorios"
 # Pasta reserva fica em Documentos, NUNCA no TEMP:
 # a limpeza de temporarios apagaria relatorios antigos guardados la.
 $PASTA_RELATORIOS_RESERVA = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "$ID_APP\Relatorios"
 
+# Limites usados pelas rotinas
+$DIAS_LIMPEZA_TEMP        = 14   # arquivos temporarios mais antigos que isso sao removidos
+$PERCENTUAL_MINIMO_DISCO  = 15   # alerta quando o espaco livre fica abaixo deste %
+$DIAS_EVENTOS             = 2    # periodo consultado no log de eventos
+$MAX_EVENTOS              = 10   # quantidade maxima de eventos listados
+$DIAS_MANTER_RELATORIOS   = 90   # relatorios e backups mais antigos sao apagados
+
 $avisos = New-Object 'System.Collections.Generic.List[string]'
 $relatorio = $null
+$pastaRelatorioAtual = $null
 $transcript = $false
+$usuarioLogadoCache = $null
+$usuarioLogadoConsultado = $false
 
 # ==========================================================
 # FUNCOES DE MENSAGEM
@@ -49,12 +60,26 @@ function Titulo($msg) {
     Write-Host "========================================================"
 }
 
-function Executar-Comando($programa, [string[]]$argumentos) {
+function Executar-Comando($programa, [string[]]$argumentos, [Text.Encoding]$codificacao = $null) {
     Info "Executando $programa $($argumentos -join ' ')"
 
+    # Alguns programas (ex.: sfc.exe) escrevem em UTF-16. Sem ajustar a
+    # codificacao, a saida aparece como "l e t r a s  e s p a c a d a s".
+    $codificacaoOriginal = [Console]::OutputEncoding
+
     try {
+        if ($codificacao) {
+            [Console]::OutputEncoding = $codificacao
+        }
+
         $ErrorActionPreference = 'Continue'
-        & $programa @argumentos 2>&1 | Out-Host
+
+        # Linhas de erro (stderr) viram texto simples, sem o
+        # cabecalho tecnico do PowerShell ("No linha:... caractere:...").
+        & $programa @argumentos 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ }
+        } | Out-Host
+
         $codigo = $LASTEXITCODE
         $ErrorActionPreference = 'Stop'
 
@@ -63,7 +88,7 @@ function Executar-Comando($programa, [string[]]$argumentos) {
             return $true
         }
 
-        Aviso "Comando retornou codigo $codigo"
+        Aviso "Comando $programa retornou codigo $codigo"
         return $false
     }
     catch {
@@ -71,6 +96,20 @@ function Executar-Comando($programa, [string[]]$argumentos) {
         Aviso $_.Exception.Message
         return $false
     }
+    finally {
+        if ($codificacao) {
+            [Console]::OutputEncoding = $codificacaoOriginal
+        }
+    }
+}
+
+# ==========================================================
+# REINICIO PENDENTE
+# ==========================================================
+
+function Testar-ReinicioPendente {
+    return (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") -or
+           (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")
 }
 
 # ==========================================================
@@ -82,6 +121,19 @@ function Executar-Comando($programa, [string[]]$argumentos) {
 # ==========================================================
 
 function Obter-UsuarioLogado {
+
+    # As consultas CIM sao lentas: o resultado e guardado na primeira chamada.
+    if ($script:usuarioLogadoConsultado) {
+        return $script:usuarioLogadoCache
+    }
+
+    $script:usuarioLogadoCache = Consultar-UsuarioLogado
+    $script:usuarioLogadoConsultado = $true
+
+    return $script:usuarioLogadoCache
+}
+
+function Consultar-UsuarioLogado {
     try {
         $nome = (Get-CimInstance Win32_ComputerSystem).UserName
 
@@ -132,13 +184,17 @@ function Obter-PastaTempUsuario([string]$conta) {
 }
 
 # ==========================================================
-# BUSCA SEGURA DE ARQUIVOS ANTIGOS
+# BUSCA SEGURA DE ITENS ANTIGOS
 # Percorre pasta por pasta e PULA atalhos de pasta
 # (juncoes / symlinks / reparse points). Assim a limpeza
 # nunca "sai" da pasta temporaria para outro lugar do disco.
+#
+# Devolve arquivos e subpastas antigos. A pasta raiz nunca
+# e devolvida. Todas as subpastas sao percorridas, mesmo as
+# recentes, para achar arquivos antigos dentro delas.
 # ==========================================================
 
-function Obter-ArquivosAntigos([string]$raiz, [datetime]$limite) {
+function Obter-ItensAntigos([string]$raiz, [datetime]$limite) {
 
     $pilha = New-Object 'System.Collections.Generic.Stack[string]'
     $pilha.Push($raiz)
@@ -164,7 +220,12 @@ function Obter-ArquivosAntigos([string]$raiz, [datetime]$limite) {
             if ($item.PSIsContainer) {
                 $pilha.Push($item.FullName)
             }
-            elseif ($item.LastWriteTime -lt $limite) {
+
+            # Exige que a CRIACAO e a ULTIMA ALTERACAO sejam antigas.
+            # Instaladores costumam extrair arquivos mantendo a data
+            # original (ex.: 2019); olhar so a alteracao apagaria
+            # arquivos de uma instalacao em andamento.
+            if ($item.LastWriteTime -lt $limite -and $item.CreationTime -lt $limite) {
                 $item
             }
         }
@@ -175,19 +236,103 @@ function Obter-ArquivosAntigos([string]$raiz, [datetime]$limite) {
 # RELATORIO AUTOMATICO
 # ==========================================================
 
+function Executar-Silencioso($programa, [string[]]$argumentos) {
+    try {
+        $ErrorActionPreference = 'Continue'
+        $null = & $programa @argumentos 2>&1
+        return ($LASTEXITCODE -eq 0)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Testar-AtalhoDePasta([string]$caminho) {
+    $item = Get-Item -LiteralPath $caminho -Force -ErrorAction Stop
+    return [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+# Cria a pasta de relatorios em ProgramData com acesso SOMENTE
+# para Administradores e SYSTEM. Por padrao, ProgramData deixa
+# qualquer usuario ler os arquivos, e os relatorios contem IPs,
+# nomes de usuario e eventos. Devolve $false se nao for seguro usar.
+function Preparar-PastaProtegida {
+
+    foreach ($caminho in @($PASTA_APP, $PASTA_RELATORIOS)) {
+
+        New-Item -ItemType Directory -Path $caminho -Force -ErrorAction Stop | Out-Null
+
+        # Um usuario comum pode criar a pasta antes como juncao
+        # apontando para outro lugar. Nesse caso, nao mexe em nada.
+        if (Testar-AtalhoDePasta $caminho) {
+            Aviso "$caminho e um atalho de pasta (juncao). Usando a pasta reserva por seguranca."
+            return $false
+        }
+
+        # Administradores passam a ser donos (sem /T: nao percorre subpastas).
+        $dono = Executar-Silencioso "icacls.exe" @($caminho, "/setowner", "*S-1-5-32-544")
+
+        $acl = Executar-Silencioso "icacls.exe" @(
+            $caminho,
+            "/inheritance:r",
+            "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
+            "/grant:r", "*S-1-5-18:(OI)(CI)F"
+        )
+
+        if (-not ($dono -and $acl)) {
+            Aviso "Nao foi possivel restringir as permissoes de $caminho."
+        }
+    }
+
+    return $true
+}
+
+# Apaga relatorios e backups do proprio app mais antigos que o limite.
+function Remover-RelatoriosAntigos([string]$pasta) {
+
+    $limite = (Get-Date).AddDays(-$DIAS_MANTER_RELATORIOS)
+    $removidos = 0
+
+    $antigos = @(Get-ChildItem -LiteralPath $pasta -File -Force -Filter "$($ID_APP)_*" -ErrorAction SilentlyContinue |
+        Where-Object {
+            ($_.Extension -eq ".txt" -or $_.Extension -eq ".pow") -and
+            $_.LastWriteTime -lt $limite -and
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        })
+
+    foreach ($arquivo in $antigos) {
+        try {
+            Remove-Item -LiteralPath $arquivo.FullName -Force -ErrorAction Stop
+            $removidos++
+        }
+        catch { }
+    }
+
+    if ($removidos -gt 0) {
+        Info "Relatorios com mais de $DIAS_MANTER_RELATORIOS dias removidos: $removidos"
+    }
+}
+
 function Iniciar-Relatorio($nome) {
 
     $script:avisos.Clear()
 
     $pasta = $PASTA_RELATORIOS
+    $pastaOk = $false
 
     try {
-        New-Item -ItemType Directory -Path $pasta -Force -ErrorAction Stop | Out-Null
+        $pastaOk = Preparar-PastaProtegida
     }
     catch {
+        $pastaOk = $false
+    }
+
+    if (-not $pastaOk) {
         $pasta = $PASTA_RELATORIOS_RESERVA
         New-Item -ItemType Directory -Path $pasta -Force | Out-Null
     }
+
+    $script:pastaRelatorioAtual = $pasta
 
     $arquivo = "$($ID_APP)_$($env:COMPUTERNAME)_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff').txt"
 
@@ -213,6 +358,8 @@ function Iniciar-Relatorio($nome) {
     }
 
     Info "Relatorio: $script:relatorio"
+
+    Remover-RelatoriosAntigos $pasta
 }
 
 function Finalizar-Relatorio {
@@ -223,7 +370,8 @@ function Finalizar-Relatorio {
         OK "Nenhum alerta registrado."
     }
     else {
-        Aviso "Total de alertas: $($script:avisos.Count)"
+        # Write-Host direto: Aviso colocaria esta linha na propria lista.
+        Write-Host "[AVISO] Total de alertas: $($script:avisos.Count)" -ForegroundColor Yellow
 
         foreach ($item in ($script:avisos | Select-Object -Unique)) {
             Write-Host " - $item"
@@ -295,7 +443,7 @@ function Tarefa2 {
             Info "Livre: $livre GB"
             Info "Espaco disponivel: $percentual%"
 
-            if ($percentual -lt 15) {
+            if ($percentual -lt $PERCENTUAL_MINIMO_DISCO) {
                 Aviso "Pouco espaco em $($d.DeviceID)"
             }
         }
@@ -315,7 +463,9 @@ function Tarefa3 {
 
     Titulo "[3/11] LIMPEZA DE TEMPORARIOS"
 
-    $limite = (Get-Date).AddDays(-14)
+    $limite = (Get-Date).AddDays(-$DIAS_LIMPEZA_TEMP)
+
+    Info "Criterio: arquivos criados e alterados ha mais de $DIAS_LIMPEZA_TEMP dias."
 
     # Pastas candidatas: TEMP de quem executou, TEMP do usuario
     # logado (se for outra pessoa) e a pasta Temp do Windows.
@@ -355,9 +505,20 @@ function Tarefa3 {
 
         $removidos = 0
         $ignorados = 0
+        $pastasRemovidas = 0
 
         try {
-            $arquivos = Obter-ArquivosAntigos $pasta $limite
+            # As datas das pastas sao lidas ANTES de apagar os arquivos:
+            # apagar um arquivo atualiza a data de alteracao da pasta.
+            $itens = @(Obter-ItensAntigos $pasta $limite)
+
+            $arquivos = @($itens | Where-Object { -not $_.PSIsContainer })
+
+            # Mais profundas primeiro, para que a pasta-mae ja esteja
+            # vazia quando chegar a vez dela.
+            $subpastas = @($itens |
+                Where-Object { $_.PSIsContainer } |
+                Sort-Object { $_.FullName.Length } -Descending)
 
             foreach ($arquivo in $arquivos) {
                 try {
@@ -369,7 +530,17 @@ function Tarefa3 {
                 }
             }
 
-            OK "Removidos: $removidos | Nao removidos: $ignorados"
+            foreach ($subpasta in $subpastas) {
+                try {
+                    # Directory.Delete sem recursao FALHA se a pasta nao
+                    # estiver vazia: nunca apaga conteudo por engano.
+                    [IO.Directory]::Delete($subpasta.FullName, $false)
+                    $pastasRemovidas++
+                }
+                catch { }
+            }
+
+            OK "Arquivos removidos: $removidos | Nao removidos (em uso ou sem permissao): $ignorados | Pastas vazias removidas: $pastasRemovidas"
         }
         catch {
             Aviso $_.Exception.Message
@@ -474,7 +645,8 @@ function Tarefa6 {
 
     Info "Verificando arquivos protegidos do Windows..."
 
-    [void](Executar-Comando "sfc.exe" @("/verifyonly"))
+    # O sfc escreve em UTF-16 (Unicode).
+    [void](Executar-Comando "sfc.exe" @("/verifyonly") ([Text.Encoding]::Unicode))
 
     Info "Esta etapa realiza diagnostico, sem reparo automatico."
 }
@@ -487,13 +659,12 @@ function Tarefa7 {
 
     Titulo "[7/11] LIMPEZA DE COMPONENTES"
 
-    $reinicio = (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") -or
-               (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")
-
-    if ($reinicio) {
+    if (Testar-ReinicioPendente) {
         Aviso "Reinicio pendente. Limpeza de componentes ignorada."
         return
     }
+
+    Info "Esta etapa pode levar varios minutos."
 
     [void](Executar-Comando "dism.exe" @(
         "/Online",
@@ -546,16 +717,42 @@ function Tarefa9 {
         else {
             Info "Microsoft Defender indisponivel ou outro antivirus instalado."
         }
-
-        $pendente = (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") -or
-                   (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")
-
-        if ($pendente) {
-            Aviso "Windows possui reinicializacao pendente."
-        }
     }
     catch {
         Aviso $_.Exception.Message
+    }
+
+    if (Testar-ReinicioPendente) {
+        Aviso "Windows possui reinicializacao pendente."
+    }
+
+    # Dispositivos com problema no Gerenciador de Dispositivos
+    # (driver ausente, com erro, sem recursos etc.). Somente leitura.
+    try {
+        $comProblema = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop |
+            Where-Object { $_.ConfigManagerErrorCode -ne 0 })
+
+        if ($comProblema.Count -eq 0) {
+            OK "Nenhum dispositivo com problema de driver."
+        }
+
+        foreach ($dispositivo in $comProblema) {
+
+            $nome = if ($dispositivo.Name) { $dispositivo.Name } else { $dispositivo.DeviceID }
+            $codigo = $dispositivo.ConfigManagerErrorCode
+
+            # 22 = desativado pelo usuario; 45 = desconectado.
+            # Nao sao defeitos: apenas informa.
+            if ($codigo -eq 22 -or $codigo -eq 45) {
+                Info "Dispositivo desativado ou desconectado (codigo $codigo): $nome"
+            }
+            else {
+                Aviso "Dispositivo com problema (codigo $codigo): $nome"
+            }
+        }
+    }
+    catch {
+        Aviso "Nao foi possivel consultar os dispositivos: $($_.Exception.Message)"
     }
 }
 
@@ -574,6 +771,18 @@ function Tarefa10 {
     [void](Executar-Comando "powercfg.exe" @("/getactivescheme"))
 
     try {
+        # Sem isto, com escala de tela acima de 100% o Windows informa
+        # uma resolucao "reduzida" (ex.: 1536x864 em vez de 1920x1080).
+        # Precisa ser chamado ANTES de carregar o Windows Forms.
+        if (-not ('WinCare.Dpi' -as [type])) {
+            Add-Type -Namespace WinCare -Name Dpi -MemberDefinition @'
+[DllImport("user32.dll")]
+public static extern bool SetProcessDPIAware();
+'@
+        }
+
+        [void][WinCare.Dpi]::SetProcessDPIAware()
+
         Add-Type -AssemblyName System.Windows.Forms
 
         foreach ($tela in [System.Windows.Forms.Screen]::AllScreens) {
@@ -596,70 +805,154 @@ function Tarefa10 {
 # pelas rotinas normais (1 a 12): somente pelo menu avancado.
 # ==========================================================
 
+# Exporta o plano de energia ativo para a pasta de relatorios
+# antes de qualquer alteracao. Devolve $false se nao conseguir:
+# nesse caso o ajuste NAO e aplicado.
+function Salvar-BackupEnergia {
+
+    Info "Salvando copia do plano de energia atual..."
+
+    try {
+        $ErrorActionPreference = 'Continue'
+        $saida = (& powercfg.exe /getactivescheme 2>&1) -join " "
+        $ErrorActionPreference = 'Stop'
+
+        # O texto depende do idioma do Windows; o GUID nao.
+        if ($saida -notmatch '[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}') {
+            Aviso "Nao foi possivel identificar o plano de energia ativo."
+            return $false
+        }
+
+        $guid = $Matches[0]
+
+        $arquivo = Join-Path $script:pastaRelatorioAtual (
+            "$($ID_APP)_PlanoEnergia_$($env:COMPUTERNAME)_$(Get-Date -Format 'yyyyMMdd_HHmmss').pow"
+        )
+
+        if (-not (Executar-Comando "powercfg.exe" @("/export", $arquivo, $guid))) {
+            # Nao deixa para tras um arquivo vazio ou incompleto.
+            Remove-Item -LiteralPath $arquivo -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+
+        Info "Copia salva em: $arquivo"
+        Info "Para restaurar: powercfg /import `"$arquivo`"  e depois  powercfg /setactive <GUID exibido>"
+        return $true
+    }
+    catch {
+        $ErrorActionPreference = 'Stop'
+        Aviso "Falha ao salvar a copia do plano de energia: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Concluir-Ajuste([bool[]]$resultados, [string]$mensagemSucesso) {
+
+    if ($resultados -contains $false) {
+        Aviso "O ajuste nao foi aplicado por completo. Veja as mensagens acima."
+    }
+    else {
+        OK $mensagemSucesso
+    }
+}
+
 function Ajuste-TelaNuncaDesliga {
 
     Titulo "AJUSTE: TELA NUNCA DESLIGA"
 
-    [void](Executar-Comando "powercfg.exe" @("/change","monitor-timeout-ac","0"))
-    [void](Executar-Comando "powercfg.exe" @("/change","monitor-timeout-dc","0"))
+    if (-not (Salvar-BackupEnergia)) {
+        Aviso "Ajuste cancelado: sem copia do plano de energia."
+        return
+    }
 
-    OK "Desligamento de tela por inatividade desativado."
+    $r = @(
+        (Executar-Comando "powercfg.exe" @("/change","monitor-timeout-ac","0")),
+        (Executar-Comando "powercfg.exe" @("/change","monitor-timeout-dc","0"))
+    )
+
+    Concluir-Ajuste $r "Desligamento de tela por inatividade desativado."
 }
 
 function Ajuste-DesativarSuspensao {
 
     Titulo "AJUSTE: DESATIVAR SUSPENSAO"
 
-    [void](Executar-Comando "powercfg.exe" @("/change","standby-timeout-ac","0"))
-    [void](Executar-Comando "powercfg.exe" @("/change","standby-timeout-dc","0"))
+    if (-not (Salvar-BackupEnergia)) {
+        Aviso "Ajuste cancelado: sem copia do plano de energia."
+        return
+    }
 
-    OK "Suspensao por inatividade desativada."
+    $r = @(
+        (Executar-Comando "powercfg.exe" @("/change","standby-timeout-ac","0")),
+        (Executar-Comando "powercfg.exe" @("/change","standby-timeout-dc","0"))
+    )
+
+    Concluir-Ajuste $r "Suspensao por inatividade desativada."
 }
 
 function Ajuste-DesativarHibernacao {
 
     Titulo "AJUSTE: DESATIVAR HIBERNACAO"
 
-    [void](Executar-Comando "powercfg.exe" @("/hibernate","off"))
+    # A hibernacao e global, nao faz parte do plano de energia:
+    # nao ha backup a fazer. Para desfazer: powercfg /hibernate on
+    $r = @(Executar-Comando "powercfg.exe" @("/hibernate","off"))
 
-    Info "A Inicializacao Rapida do Windows tambem foi desligada."
+    Concluir-Ajuste $r "Hibernacao desativada. A Inicializacao Rapida do Windows tambem foi desligada."
+    Info "Para desfazer: powercfg /hibernate on"
 }
 
 function Ajuste-TampaNaoFazNada {
 
     Titulo "AJUSTE: TAMPA DO NOTEBOOK NAO FAZ NADA"
 
-    [void](Executar-Comando "powercfg.exe" @(
-        "/setacvalueindex","SCHEME_CURRENT","SUB_BUTTONS","LIDACTION","0"
-    ))
+    if (-not (Salvar-BackupEnergia)) {
+        Aviso "Ajuste cancelado: sem copia do plano de energia."
+        return
+    }
 
-    [void](Executar-Comando "powercfg.exe" @(
-        "/setdcvalueindex","SCHEME_CURRENT","SUB_BUTTONS","LIDACTION","0"
-    ))
+    $r = @(
+        (Executar-Comando "powercfg.exe" @("/setacvalueindex","SCHEME_CURRENT","SUB_BUTTONS","LIDACTION","0")),
+        (Executar-Comando "powercfg.exe" @("/setdcvalueindex","SCHEME_CURRENT","SUB_BUTTONS","LIDACTION","0")),
+        (Executar-Comando "powercfg.exe" @("/setactive","SCHEME_CURRENT"))
+    )
 
-    [void](Executar-Comando "powercfg.exe" @("/setactive","SCHEME_CURRENT"))
+    Concluir-Ajuste $r "Fechar a tampa nao suspende mais o notebook."
 }
 
 function Ajuste-CpuMinima100 {
 
     Titulo "AJUSTE: CPU MINIMA 100% NA TOMADA"
 
-    [void](Executar-Comando "powercfg.exe" @(
-        "/setacvalueindex","SCHEME_CURRENT","SUB_PROCESSOR","PROCTHROTTLEMIN","100"
-    ))
+    if (-not (Salvar-BackupEnergia)) {
+        Aviso "Ajuste cancelado: sem copia do plano de energia."
+        return
+    }
 
-    [void](Executar-Comando "powercfg.exe" @(
-        "/setdcvalueindex","SCHEME_CURRENT","SUB_PROCESSOR","PROCTHROTTLEMIN","5"
-    ))
+    # Somente na tomada (AC). O valor na bateria nao e alterado.
+    $r = @(
+        (Executar-Comando "powercfg.exe" @("/setacvalueindex","SCHEME_CURRENT","SUB_PROCESSOR","PROCTHROTTLEMIN","100")),
+        (Executar-Comando "powercfg.exe" @("/setactive","SCHEME_CURRENT"))
+    )
 
-    [void](Executar-Comando "powercfg.exe" @("/setactive","SCHEME_CURRENT"))
+    Concluir-Ajuste $r "Estado minimo do processador na tomada = 100%."
 }
 
 function Ajuste-ReescanearDispositivos {
 
     Titulo "AJUSTE: REESCANEAR DISPOSITIVOS"
 
-    [void](Executar-Comando "pnputil.exe" @("/scan-devices"))
+    # pnputil /scan-devices existe a partir do Windows 10 2004 (build 19041).
+    $build = [int](Get-CimInstance Win32_OperatingSystem).BuildNumber
+
+    if ($build -lt 19041) {
+        Aviso "Reescanear dispositivos requer Windows 10 versao 2004 ou mais recente (build atual: $build)."
+        return
+    }
+
+    $r = @(Executar-Comando "pnputil.exe" @("/scan-devices"))
+
+    Concluir-Ajuste $r "Reescaneamento de dispositivos concluido."
 }
 
 # ==========================================================
@@ -678,8 +971,8 @@ function Tarefa11 {
         $eventos = @(Get-WinEvent -FilterHashtable @{
             LogName = "System"
             Level = 1, 2
-            StartTime = (Get-Date).AddDays(-2)
-        } -MaxEvents 10 -ErrorAction Stop)
+            StartTime = (Get-Date).AddDays(-$DIAS_EVENTOS)
+        } -MaxEvents $MAX_EVENTOS -ErrorAction Stop)
 
         foreach ($evento in $eventos) {
 
@@ -690,13 +983,11 @@ function Tarefa11 {
                 $mensagem = $mensagem.Substring(0,150)
             }
 
-            $nivel = if ($evento.Level -eq 1) { "CRITICO" } else { "ERRO" }
-
             if ($evento.Level -eq 1) {
                 Aviso "Evento critico $($evento.Id) - $($evento.ProviderName) em $($evento.TimeCreated)"
             }
             else {
-                Info "[$nivel] Evento $($evento.Id) - $($evento.ProviderName) em $($evento.TimeCreated)"
+                Info "[ERRO] Evento $($evento.Id) - $($evento.ProviderName) em $($evento.TimeCreated)"
             }
 
             Info "$mensagem"
@@ -729,6 +1020,8 @@ function Executar-Manutencao([string[]]$tarefas, [string]$descricao) {
 
         foreach ($tarefa in $tarefas) {
 
+            $cronometro = [Diagnostics.Stopwatch]::StartNew()
+
             try {
                 switch ($tarefa) {
                     "1" { Tarefa1 }
@@ -750,11 +1043,16 @@ function Executar-Manutencao([string[]]$tarefas, [string]$descricao) {
                     "ajuste-tampa"       { Ajuste-TampaNaoFazNada }
                     "ajuste-cpu"         { Ajuste-CpuMinima100 }
                     "ajuste-dispositivos" { Ajuste-ReescanearDispositivos }
+
+                    default { Aviso "Tarefa desconhecida: $tarefa" }
                 }
             }
             catch {
                 Aviso "Erro na etapa $tarefa : $($_.Exception.Message)"
             }
+
+            $cronometro.Stop()
+            Info ("Etapa {0} concluida em {1:hh\:mm\:ss}" -f $tarefa, $cronometro.Elapsed)
         }
     }
     catch {
@@ -808,12 +1106,12 @@ function Menu-Avancado {
         # Cada opcao aponta para um ajuste e para o aviso mostrado
         # antes da confirmacao.
         $mapa = @{
-            "1" = @{ Id = "ajuste-tela";         Nome = "Tela nunca desliga";            Risco = "Aumenta o consumo de energia." }
-            "2" = @{ Id = "ajuste-suspensao";    Nome = "Desativar suspensao";           Risco = "Notebooks gastam mais bateria." }
-            "3" = @{ Id = "ajuste-hibernacao";   Nome = "Desativar hibernacao";          Risco = "Desliga tambem a Inicializacao Rapida. Em notebooks, perde a protecao quando a bateria acaba." }
-            "4" = @{ Id = "ajuste-tampa";        Nome = "Tampa do notebook nao faz nada"; Risco = "O notebook pode esquentar se for guardado ligado na mochila." }
-            "5" = @{ Id = "ajuste-cpu";          Nome = "CPU minima 100% na tomada";     Risco = "Mais calor, ruido e consumo de energia." }
-            "7" = @{ Id = "ajuste-dispositivos"; Nome = "Reescanear dispositivos";       Risco = "Requer Windows 10 versao 2004 ou mais recente." }
+            "1" = @{ Id = "ajuste-tela";         Nome = "Tela nunca desliga";            Backup = $true;  Risco = "Aumenta o consumo de energia." }
+            "2" = @{ Id = "ajuste-suspensao";    Nome = "Desativar suspensao";           Backup = $true;  Risco = "Notebooks gastam mais bateria." }
+            "3" = @{ Id = "ajuste-hibernacao";   Nome = "Desativar hibernacao";          Backup = $false; Risco = "Desliga tambem a Inicializacao Rapida. Em notebooks, perde a protecao quando a bateria acaba." }
+            "4" = @{ Id = "ajuste-tampa";        Nome = "Tampa do notebook nao faz nada"; Backup = $true;  Risco = "O notebook pode esquentar se for guardado ligado na mochila." }
+            "5" = @{ Id = "ajuste-cpu";          Nome = "CPU minima 100% na tomada";     Backup = $true;  Risco = "Mais calor, ruido e consumo de energia. O valor na bateria nao e alterado." }
+            "7" = @{ Id = "ajuste-dispositivos"; Nome = "Reescanear dispositivos";       Backup = $false; Risco = "Requer Windows 10 versao 2004 ou mais recente." }
         }
 
         if (-not $mapa.ContainsKey($op)) {
@@ -828,6 +1126,10 @@ function Menu-Avancado {
         Write-Host "AJUSTE: $($ajuste.Nome)" -ForegroundColor Cyan
         Write-Host "ATENCAO: Este ajuste altera configuracoes do Windows." -ForegroundColor Yellow
         Write-Host "Risco: $($ajuste.Risco)" -ForegroundColor Yellow
+
+        if ($ajuste.Backup) {
+            Write-Host "Uma copia do plano de energia atual sera salva na pasta de relatorios antes do ajuste."
+        }
 
         $confirmacao = (Read-Host "Digite SIM para confirmar").Trim()
 
@@ -928,11 +1230,11 @@ while ($true) {
 
         $pasta = $PASTA_RELATORIOS
 
-        if (-not (Test-Path $pasta)) {
+        if (-not (Test-Path -LiteralPath $pasta)) {
             $pasta = $PASTA_RELATORIOS_RESERVA
         }
 
-        if (Test-Path $pasta) {
+        if (Test-Path -LiteralPath $pasta) {
             Start-Process explorer.exe -ArgumentList @($pasta)
         }
         else {

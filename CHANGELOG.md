@@ -7,8 +7,34 @@ O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e 
 ## [Não lançado]
 
 ### Planejado
-- Backup e restauração das configurações de energia.
+- Restauração automática do plano de energia a partir do backup.
 - Opção para ativar o plano **Desempenho Máximo**.
+- Modo automático por parâmetros (sem menu), para Tarefa Agendada / RMM.
+- Identificar antivírus de terceiros pela Central de Segurança do Windows.
+
+## [1.1.0] - 2026-12-08
+
+### Adicionado
+- A opção 9 agora lista **dispositivos com problema de driver** (Gerenciador de Dispositivos). Antes ela só verificava o antivírus.
+- Antes de cada ajuste de energia, o plano ativo é exportado (`powercfg /export`) para a pasta de relatórios. Sem essa cópia, o ajuste é cancelado.
+- Tempo gasto em cada etapa aparece no relatório.
+- A limpeza de temporários também remove **pastas vazias** antigas.
+- Relatórios e backups com mais de 90 dias são apagados automaticamente.
+- Limites (dias da limpeza, % de disco, período de eventos etc.) ficam configuráveis no topo do script.
+
+### Alterado
+- A pasta `C:\ProgramData\WinCareToolkit` passa a ser acessível **somente por Administradores e SYSTEM**. Antes, qualquer usuário do computador podia ler os relatórios. Se a pasta for um atalho (junção), a pasta reserva é usada.
+- "CPU mínima 100%" altera **somente** o valor na tomada; o valor na bateria não é mais mudado para 5%.
+- "Reescanear dispositivos" verifica a versão do Windows antes de executar.
+- Mensagens de erro de programas externos aparecem no relatório sem o cabeçalho técnico do PowerShell.
+
+### Corrigido
+- O resumo listava "Total de alertas: N" como se fosse um dos alertas.
+- Os ajustes avançados exibiam sucesso mesmo quando o `powercfg` falhava.
+- A limpeza podia apagar arquivos recém-extraídos por instaladores que preservam a data original. Agora a data de **criação** também precisa ser antiga.
+- A saída do `sfc` aparecia com letras espaçadas no relatório.
+- A resolução dos monitores aparecia reduzida com escala de tela acima de 100%.
+- Uma tarefa desconhecida era ignorada em silêncio.
 
 ## [1.0.0] - 2026-12-07
 

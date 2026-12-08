@@ -1,6 +1,7 @@
 # Relatorios gerados pela ferramenta
 # (contem nome do computador, usuario, IPs e eventos: nunca publicar)
 WinCareToolkit_*.txt
+WinCareToolkit_*.pow
 Relatorios/
 relatorios/
 

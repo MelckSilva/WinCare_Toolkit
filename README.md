@@ -56,13 +56,13 @@ Legenda: 🔍 **só lê** informações · ✏️ **altera** algo no Windows
 |---|---|---|---|
 | 1 | Inventário e memória RAM | 🔍 | Mostra versão do Windows, fabricante, modelo, RAM total/livre e último boot. |
 | 2 | Espaço em disco | 🔍 | Mostra capacidade e espaço livre de cada disco. Alerta abaixo de 15% livre. |
-| 3 | Limpeza de temporários | ✏️ | Apaga arquivos com **mais de 14 dias** no `%TEMP%` de quem executou, no `%TEMP%` do **usuário logado** (quando outro administrador autorizou a elevação) e em `C:\Windows\Temp`. Arquivos em uso são ignorados, e atalhos de pasta (junções) nunca são seguidos. |
+| 3 | Limpeza de temporários | ✏️ | Apaga arquivos **criados e alterados há mais de 14 dias** no `%TEMP%` de quem executou, no `%TEMP%` do **usuário logado** (quando outro administrador autorizou a elevação) e em `C:\Windows\Temp`, e depois remove as pastas antigas que ficaram vazias. Arquivos em uso são ignorados, e atalhos de pasta (junções) nunca são seguidos. |
 | 4 | Windows Search | 🔍 / ✏️ | Mostra o estado do serviço. Se estiver parado (e não desativado), **tenta iniciá-lo**. |
 | 5 | Rede e DNS | 🔍 / ✏️ | Mostra IP e gateway das placas ativas e **limpa o cache de DNS** (`ipconfig /flushdns`). |
 | 6 | DISM e SFC | 🔍 | Diagnóstico com `DISM /CheckHealth` e `sfc /verifyonly`. Não repara nada. |
 | 7 | Limpeza de componentes | ✏️ | Executa `DISM /StartComponentCleanup` (remove versões antigas de componentes do Windows). Não usa `/ResetBase`. É ignorada se houver reinício pendente. |
 | 8 | Otimização SSD / HDD | ✏️ | Executa `defrag C: /O`: o Windows escolhe a operação certa (TRIM no SSD, desfragmentação no HDD). |
-| 9 | Antivírus e drivers | 🔍 | Mostra o estado do Microsoft Defender e avisa se há reinício pendente. |
+| 9 | Antivírus e drivers | 🔍 | Mostra o estado do Microsoft Defender, avisa se há reinício pendente e lista dispositivos com problema de driver no Gerenciador de Dispositivos. |
 | 10 | Energia e monitores | 🔍 | Mostra o plano de energia ativo e os monitores conectados. |
 | 11 | Erros recentes | 🔍 | Lista até 10 eventos de **erro** e **críticos** do log *Sistema* dos últimos 2 dias (ex.: Kernel-Power 41, desligamento inesperado). Eventos críticos entram no resumo de alertas. |
 | 12 | Executar todas | ✏️ | Executa as opções 1 a 11 em sequência. |
@@ -79,11 +79,22 @@ Os ajustes só são aplicados por este menu, depois que o risco é exibido e voc
 | 2 | Desativar suspensão | Tempo para suspender = nunca (tomada e bateria). | Notebooks gastam mais bateria. |
 | 3 | Desativar hibernação | `powercfg /hibernate off`. Apaga o `hiberfil.sys`. | Também desliga a **Inicialização Rápida**. Em notebooks, perde-se a proteção quando a bateria acaba. |
 | 4 | Tampa não faz nada | Fechar a tampa do notebook não suspende. | O notebook pode **esquentar dentro da mochila**. |
-| 5 | CPU mínima 100% na tomada | Estado mínimo do processador = 100% na tomada (5% na bateria). | Mais calor, ruído e consumo. |
+| 5 | CPU mínima 100% na tomada | Estado mínimo do processador = 100% na tomada. O valor na bateria não é alterado. | Mais calor, ruído e consumo. |
 | 6 | Diagnosticar monitores | Mostra os monitores (só leitura). | — |
 | 7 | Reescanear dispositivos | `pnputil /scan-devices`. | Requer Windows 10 versão 2004 ou mais recente. |
 
-> Os ajustes avançados ainda **não têm opção de desfazer** automática. Para voltar ao padrão, use **Configurações → Sistema → Energia** ou o comando `powercfg -restoredefaultschemes` (que restaura **todos** os planos de energia ao padrão do Windows).
+#### Como desfazer
+
+Antes dos ajustes 1, 2, 4 e 5, o plano de energia ativo é salvo na pasta de relatórios como `WinCareToolkit_PlanoEnergia_<computador>_<data>.pow`. Se a cópia não puder ser salva, o ajuste é cancelado. Para restaurar, em um terminal como administrador:
+
+```powershell
+powercfg /import "C:\ProgramData\WinCareToolkit\Relatorios\WinCareToolkit_PlanoEnergia_....pow"
+# o comando mostra o GUID do plano importado; ative-o com:
+powercfg /setactive <GUID>
+```
+
+- **Hibernação** (ajuste 3) não faz parte do plano de energia: desfaça com `powercfg /hibernate on`.
+- Para voltar tudo ao padrão do Windows: `powercfg -restoredefaultschemes` (restaura **todos** os planos).
 
 ---
 
@@ -97,6 +108,8 @@ C:\ProgramData\WinCareToolkit\Relatorios\
 
 Se essa pasta não puder ser criada, o relatório vai para `Documentos\WinCareToolkit\Relatorios\` de quem executou. Os relatórios nunca ficam no `%TEMP%`, para que a limpeza de temporários não os apague.
 
+A pasta `C:\ProgramData\WinCareToolkit` é acessível **somente por Administradores e SYSTEM**: usuários comuns do computador não conseguem ler os relatórios. Relatórios e backups com mais de **90 dias** são apagados automaticamente. Os limites (dias, porcentagens) podem ser alterados na seção `CONFIGURACOES GERAIS`, no topo do script.
+
 Os relatórios contêm **nome do computador, quem executou, o usuário logado, endereços IP, gateway e mensagens de eventos**. Revise e remova essas informações antes de anexar um relatório em uma *issue* pública. O `.gitignore` do projeto já impede que relatórios sejam enviados ao repositório por engano.
 
 O WinCare Toolkit **não envia nenhum dado para a internet**.
@@ -106,9 +119,10 @@ O WinCare Toolkit **não envia nenhum dado para a internet**.
 ## Limitações conhecidas
 
 - A interface está em português, sem acentos (para evitar problemas de codificação no terminal).
-- A saída de `sfc` e `dism` pode aparecer com letras espaçadas ou acentos incorretos no relatório.
-- A resolução de monitores pode aparecer menor que a real quando a escala de tela está acima de 100%.
-- Ainda não há modo automático (sem menu) nem opção de desfazer os ajustes de energia.
+- A otimização de armazenamento (opção 8) atua só na unidade do sistema (`C:`).
+- Com antivírus de terceiros, a opção 9 mostra apenas o estado do Microsoft Defender.
+- Ainda não há modo automático (sem menu) nem restauração automática do plano de energia (o backup é manual, veja [Como desfazer](#como-desfazer)).
+- Se uma política de grupo (GPO) definir a política de execução do PowerShell, o `-ExecutionPolicy Bypass` do `Iniciar.bat` é ignorado e o script pode não abrir.
 
 Melhorias planejadas estão no [CHANGELOG](CHANGELOG.md).
 
